@@ -1168,7 +1168,7 @@ async function refreshUserBalance() {
 // ---------------- ADMIN PANEL LOGIC ----------------
 function openAdminPanel() {
   if (!currentUser || currentUser.role !== 'admin') {
-    showToast('Vui lòng đăng nhập tài khoản Admin nghiaz để vào trang quản trị!', 'error');
+    showToast('Vui lòng đăng nhập tài khoản Admin để vào trang quản trị!', 'error');
     openAuthModal('login');
     return;
   }

@@ -287,6 +287,39 @@ function authenticateUser(req, res, next) {
   next();
 }
 
+// Middleware bắt buộc khởi tạo và đồng bộ database trước khi xác thực JWT và xử lý API
+app.use(async (req, res, next) => {
+  if (req.path === '/api/health' || req.path === '/ping') return next();
+  try {
+    const isApi = req.path.startsWith('/api/');
+    const isWriteApi = isApi && req.method !== 'GET';
+    if (isApi) {
+      await ensureDb(isWriteApi);
+    } else if (!isDatabaseReady) {
+      await ensureDb(false);
+    }
+  } catch (err) {
+    console.error('[ensureDb Middleware Error]', err.message);
+  }
+  next();
+});
+
+// Đảm bảo mọi thao tác ghi MongoDB hoàn tất trước khi Vercel Serverless đóng gói phản hồi
+app.use((req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    return next();
+  }
+  const origJson = res.json.bind(res);
+  res.json = function(body) {
+    if (res.headersSent) return res;
+    flushMongoSync().finally(() => {
+      if (!res.headersSent) origJson(body);
+    });
+    return res;
+  };
+  next();
+});
+
 app.use(authenticateUser);
 
 /**
@@ -473,31 +506,39 @@ async function refreshFromMongo() {
 
 function seedAdminUser() {
   const users = readJSON(USERS_FILE, []);
-  let admin = users.find(u => u.username.toLowerCase() === 'nghiaz');
-  const salt = bcrypt.genSaltSync(10);
-  const hashedPassword = bcrypt.hashSync('123456', salt);
+  const defaultAdmins = [
+    { id: 'admin_nghiaz', username: 'nghiaz', defaultPass: '123456', fullname: 'Admin NghiaZ (Chủ Shop)' },
+    { id: 'admin_hqk0209', username: 'hqk0209', defaultPass: 'khanh2k9', fullname: 'Admin HQK0209' }
+  ];
 
-  if (!admin) {
-    admin = {
-      id: 'admin_nghiaz',
-      username: 'nghiaz',
-      password: hashedPassword,
-      fullname: 'Admin NghiaZ (Chủ Shop)',
-      balance: 10000000,
-      role: 'admin',
-      createdAt: new Date().toISOString()
-    };
-    users.unshift(admin);
-    writeJSON(USERS_FILE, users);
-    console.log('[OK] Khởi tạo tài khoản Admin nghiaz mặc định (mật khẩu ban đầu: 123456).');
-  } else {
-    // Không ghi đè mật khẩu khi admin đã thay đổi mật khẩu
-    if (admin.role !== 'admin') {
+  let changed = false;
+  for (const cfg of defaultAdmins) {
+    let admin = users.find(u => u.username.toLowerCase() === cfg.username);
+    if (!admin) {
+      const salt = bcrypt.genSaltSync(10);
+      admin = {
+        id: cfg.id,
+        username: cfg.username,
+        password: bcrypt.hashSync(cfg.defaultPass, salt),
+        fullname: cfg.fullname,
+        balance: 10000000,
+        role: 'admin',
+        createdAt: new Date().toISOString()
+      };
+      users.unshift(admin);
+      changed = true;
+      console.log(`[OK] Khởi tạo tài khoản Admin ${cfg.username}.`);
+    } else if (admin.role !== 'admin') {
+      // Không ghi đè mật khẩu khi admin đã thay đổi mật khẩu
       admin.role = 'admin';
-      writeJSON(USERS_FILE, users);
+      changed = true;
     }
-    console.log('[OK] Đã bảo toàn và đồng bộ quyền Admin cho tài khoản nghiaz.');
   }
+
+  if (changed) {
+    writeJSON(USERS_FILE, users);
+  }
+  console.log('[OK] Đã bảo toàn và đồng bộ quyền Admin.');
 }
 
 function seedDefaultProducts() {
@@ -574,38 +615,6 @@ async function ensureDb(forceRefresh = false) {
   }
 }
 
-// Middleware bắt buộc khởi tạo và đồng bộ database trước khi vào API route
-app.use(async (req, res, next) => {
-  try {
-    const isApi = req.path.startsWith('/api/');
-    const isWriteApi = isApi && req.method !== 'GET';
-    if (isApi) {
-      await ensureDb(isWriteApi);
-    } else if (!isDatabaseReady) {
-      await ensureDb(false);
-    }
-  } catch (err) {
-    console.error('[ensureDb Middleware Error]', err.message);
-  }
-  next();
-});
-
-// Đảm bảo mọi thao tác ghi MongoDB hoàn tất trước khi Vercel Serverless đóng gói phản hồi
-app.use((req, res, next) => {
-  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
-    return next();
-  }
-  const origJson = res.json.bind(res);
-  res.json = function(body) {
-    if (res.headersSent) return res;
-    flushMongoSync().finally(() => {
-      if (!res.headersSent) origJson(body);
-    });
-    return res;
-  };
-  next();
-});
-
 // ========================================================
 // 4. API TÀI KHOẢN & XÁC THỰC (AUTH)
 // ========================================================
@@ -639,7 +648,7 @@ app.post('/api/auth/register', async (req, res) => {
       password: hashedPassword,
       fullname: fullname ? fullname.trim() : username,
       balance: 0,
-      role: cleanUser === 'nghiaz' ? 'admin' : 'user',
+      role: ['nghiaz', 'hqk0209'].includes(cleanUser) ? 'admin' : 'user',
       createdAt: new Date().toISOString()
     };
 
@@ -1764,7 +1773,7 @@ app.post('/api/admin/approve-deposit', requireAdmin, async (req, res) => {
 // Xóa tài khoản User vi phạm
 app.delete('/api/admin/users/:username', requireAdmin, async (req, res) => {
   const { username } = req.params;
-  if (username.toLowerCase() === 'nghiaz') {
+  if (['nghiaz', 'hqk0209'].includes(username.toLowerCase())) {
     return res.status(400).json({ success: false, message: 'Không thể xóa tài khoản Admin gốc!' });
   }
 
