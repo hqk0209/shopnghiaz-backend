@@ -41,11 +41,13 @@ let db = null;
 
 // Đảm bảo thư mục lưu ảnh upload tồn tại
 const UPLOADS_DIR = path.join(__dirname, 'public', 'uploads');
-if (!fs.existsSync(UPLOADS_DIR)) {
-  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-}
+try {
+  if (!fs.existsSync(UPLOADS_DIR)) {
+    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  }
+} catch (_) {}
 
-// Middleware khôi phục ảnh từ MongoDB nếu ổ đĩa tạm Render bị reset
+// Middleware khôi phục ảnh từ MongoDB nếu ổ đĩa tạm Render bị reset hoặc chạy trên Vercel Serverless
 app.get('/uploads/:filename', async (req, res, next) => {
   const { filename } = req.params;
   const localFile = path.join(UPLOADS_DIR, filename);
@@ -57,16 +59,18 @@ app.get('/uploads/:filename', async (req, res, next) => {
     try {
       const imgDoc = await db.collection('images').findOne({ filename });
       if (imgDoc && imgDoc.data) {
-        const matches = imgDoc.data.match(/^data:image\/([A-Za-z-+\/]+);base64,(.+)$/);
-        let ext = imgDoc.ext || 'png';
+        const matches = imgDoc.data.match(/^data:image\/([A-Za-z0-9.+/-]+);base64,(.+)$/);
+        let ext = (imgDoc.ext || 'png').toLowerCase();
         let buffer;
         if (matches && matches.length === 3) {
+          ext = matches[1].toLowerCase().replace('jpeg', 'jpg').replace('svg+xml', 'svg');
           buffer = Buffer.from(matches[2], 'base64');
         } else {
           buffer = Buffer.from(imgDoc.data, 'base64');
         }
         try { fs.writeFileSync(localFile, buffer); } catch (_) {}
-        res.setHeader('Content-Type', `image/${ext === 'jpg' ? 'jpeg' : ext}`);
+        const mimeType = ext === 'svg' ? 'image/svg+xml' : `image/${ext === 'jpg' ? 'jpeg' : ext}`;
+        res.setHeader('Content-Type', mimeType);
         res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
         return res.send(buffer);
       }
@@ -81,9 +85,11 @@ app.use('/uploads', express.static(UPLOADS_DIR));
 
 // Paths to database files
 const DATA_DIR = path.join(__dirname, 'data');
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-}
+try {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+} catch (_) {}
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
 const PRODUCTS_FILE = path.join(DATA_DIR, 'products.json');
 const TRANSACTIONS_FILE = path.join(DATA_DIR, 'transactions.json');
@@ -163,28 +169,53 @@ async function syncCollectionToMongo(colName, items, idField = 'id') {
   }
 }
 
+const mongoSyncQueues = {};
+const pendingMongoSyncs = new Set();
+
+function enqueueMongoSync(key, fn) {
+  const prev = mongoSyncQueues[key] || Promise.resolve();
+  const next = prev.then(fn, fn).catch(err => {
+    console.error(`[MongoDB Queue Error] ${key}:`, err.message);
+  });
+  mongoSyncQueues[key] = next;
+  pendingMongoSyncs.add(next);
+  next.finally(() => {
+    if (mongoSyncQueues[key] === next) delete mongoSyncQueues[key];
+    pendingMongoSyncs.delete(next);
+  });
+  return next;
+}
+
+async function flushMongoSync() {
+  while (pendingMongoSyncs.size > 0) {
+    await Promise.allSettled(Array.from(pendingMongoSyncs));
+  }
+}
+
 /**
  * Ghi dữ liệu đồng thời vào memoryStore, file cục bộ và sao lưu lên MongoDB Cloud
  */
 function writeJSON(filePath, data) {
   memoryStore[filePath] = data;
-  const ok = writeLocalJSON(filePath, data);
+  writeLocalJSON(filePath, data);
   if (db) {
     if (filePath === PRODUCTS_FILE) {
-      syncCollectionToMongo('products', data, 'id');
+      return enqueueMongoSync('products', () => syncCollectionToMongo('products', data, 'id'));
     } else if (filePath === USERS_FILE) {
-      syncCollectionToMongo('users', data, 'username');
+      return enqueueMongoSync('users', () => syncCollectionToMongo('users', data, 'username'));
     } else if (filePath === TRANSACTIONS_FILE) {
-      syncCollectionToMongo('transactions', data, 'id');
+      return enqueueMongoSync('transactions', () => syncCollectionToMongo('transactions', data, 'id'));
     } else if (filePath === SETTINGS_FILE) {
-      db.collection('settings').replaceOne(
-        { _id: 'global' },
-        { _id: 'global', ...data },
-        { upsert: true }
-      ).catch(err => console.error('[MongoDB Error] Đồng bộ settings:', err.message));
+      return enqueueMongoSync('settings', () =>
+        db.collection('settings').replaceOne(
+          { _id: 'global' },
+          { _id: 'global', ...data },
+          { upsert: true }
+        ).catch(err => console.error('[MongoDB Error] Đồng bộ settings:', err.message))
+      );
     }
   }
-  return ok;
+  return Promise.resolve(true);
 }
 
 /**
@@ -403,30 +434,41 @@ async function initDatabase() {
  * Tự động làm mới cache từ MongoDB khi chạy trên Serverless
  */
 let lastDbSync = 0;
+let dbRefreshPromise = null;
 async function refreshFromMongo() {
   if (!db) return;
-  try {
-    const mongoSettings = await db.collection('settings').findOne({ _id: 'global' });
-    if (mongoSettings) {
-      const { _id, ...cleanSettings } = mongoSettings;
-      memoryStore[SETTINGS_FILE] = cleanSettings;
+  if (dbRefreshPromise) return dbRefreshPromise;
+  dbRefreshPromise = (async () => {
+    try {
+      await flushMongoSync();
+      const [mongoSettings, mongoProducts, mongoUsers, mongoTx] = await Promise.all([
+        db.collection('settings').findOne({ _id: 'global' }),
+        db.collection('products').find({}).toArray(),
+        db.collection('users').find({}).toArray(),
+        db.collection('transactions').find({}).toArray()
+      ]);
+
+      if (mongoSettings) {
+        const { _id, ...cleanSettings } = mongoSettings;
+        memoryStore[SETTINGS_FILE] = cleanSettings;
+      }
+      if (Array.isArray(mongoProducts) && mongoProducts.length > 0) {
+        memoryStore[PRODUCTS_FILE] = mongoProducts.map(({ _id, ...rest }) => rest);
+      }
+      if (Array.isArray(mongoUsers) && mongoUsers.length > 0) {
+        memoryStore[USERS_FILE] = mongoUsers.map(({ _id, ...rest }) => rest);
+      }
+      if (Array.isArray(mongoTx) && mongoTx.length > 0) {
+        memoryStore[TRANSACTIONS_FILE] = mongoTx.map(({ _id, ...rest }) => rest);
+      }
+      lastDbSync = Date.now();
+    } catch (e) {
+      console.error('[Mongo Refresh Error]', e.message);
+    } finally {
+      dbRefreshPromise = null;
     }
-    const mongoProducts = await db.collection('products').find({}).toArray();
-    if (mongoProducts && mongoProducts.length > 0) {
-      memoryStore[PRODUCTS_FILE] = mongoProducts.map(({ _id, ...rest }) => rest);
-    }
-    const mongoUsers = await db.collection('users').find({}).toArray();
-    if (mongoUsers && mongoUsers.length > 0) {
-      memoryStore[USERS_FILE] = mongoUsers.map(({ _id, ...rest }) => rest);
-    }
-    const mongoTx = await db.collection('transactions').find({}).toArray();
-    if (mongoTx && mongoTx.length > 0) {
-      memoryStore[TRANSACTIONS_FILE] = mongoTx.map(({ _id, ...rest }) => rest);
-    }
-    lastDbSync = Date.now();
-  } catch (e) {
-    console.error('[Mongo Refresh Error]', e.message);
-  }
+  })();
+  return dbRefreshPromise;
 }
 
 function seedAdminUser() {
@@ -516,14 +558,7 @@ function seedDefaultProducts() {
 let isDatabaseReady = false;
 let dbInitPromise = null;
 
-async function ensureDb() {
-  if (isDatabaseReady && db) {
-    if (Date.now() - lastDbSync > 10000) {
-      lastDbSync = Date.now();
-      refreshFromMongo().catch(err => console.error('[Background Mongo Refresh]', err.message));
-    }
-    return;
-  }
+async function ensureDb(forceRefresh = false) {
   if (!dbInitPromise) {
     dbInitPromise = (async () => {
       await initDatabase();
@@ -534,15 +569,40 @@ async function ensureDb() {
     })();
   }
   await dbInitPromise;
+  if (isDatabaseReady && db && (forceRefresh || Date.now() - lastDbSync > 2000)) {
+    await refreshFromMongo();
+  }
 }
 
-// Middleware bắt buộc khởi tạo database trước khi vào bất kỳ route nào
+// Middleware bắt buộc khởi tạo và đồng bộ database trước khi vào API route
 app.use(async (req, res, next) => {
   try {
-    await ensureDb();
+    const isApi = req.path.startsWith('/api/');
+    const isWriteApi = isApi && req.method !== 'GET';
+    if (isApi) {
+      await ensureDb(isWriteApi);
+    } else if (!isDatabaseReady) {
+      await ensureDb(false);
+    }
   } catch (err) {
     console.error('[ensureDb Middleware Error]', err.message);
   }
+  next();
+});
+
+// Đảm bảo mọi thao tác ghi MongoDB hoàn tất trước khi Vercel Serverless đóng gói phản hồi
+app.use((req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    return next();
+  }
+  const origJson = res.json.bind(res);
+  res.json = function(body) {
+    if (res.headersSent) return res;
+    flushMongoSync().finally(() => {
+      if (!res.headersSent) origJson(body);
+    });
+    return res;
+  };
   next();
 });
 
@@ -722,10 +782,10 @@ app.post('/api/products', requireAdmin, async (req, res) => {
     createdAt: new Date().toISOString()
   };
 
-  await dbLock.acquire(() => {
+  await dbLock.acquire(async () => {
     const products = readJSON(PRODUCTS_FILE, []);
     products.unshift(newProduct);
-    writeJSON(PRODUCTS_FILE, products);
+    await writeJSON(PRODUCTS_FILE, products);
   });
 
   res.status(201).json({ success: true, message: 'Thêm sản phẩm thành công!', data: newProduct });
@@ -736,7 +796,7 @@ app.put('/api/products/:id', requireAdmin, async (req, res) => {
   const { id } = req.params;
   const { name, price, stock, category, description, image, downloadUrl } = req.body;
 
-  const result = await dbLock.acquire(() => {
+  const result = await dbLock.acquire(async () => {
     let products = readJSON(PRODUCTS_FILE, []);
     const pIndex = products.findIndex(p => p.id === id);
     if (pIndex === -1) {
@@ -752,7 +812,7 @@ app.put('/api/products/:id', requireAdmin, async (req, res) => {
     if (downloadUrl !== undefined) products[pIndex].downloadUrl = downloadUrl.trim();
     products[pIndex].updatedAt = new Date().toISOString();
 
-    writeJSON(PRODUCTS_FILE, products);
+    await writeJSON(PRODUCTS_FILE, products);
     return { status: 200, data: { success: true, message: 'Đã cập nhật sản phẩm thành công!', data: products[pIndex] } };
   });
 
@@ -763,7 +823,7 @@ app.put('/api/products/:id', requireAdmin, async (req, res) => {
 app.delete('/api/products/:id', requireAdmin, async (req, res) => {
   const { id } = req.params;
 
-  const result = await dbLock.acquire(() => {
+  const result = await dbLock.acquire(async () => {
     let products = readJSON(PRODUCTS_FILE, []);
     const initialLength = products.length;
     products = products.filter(p => p.id !== id);
@@ -772,7 +832,7 @@ app.delete('/api/products/:id', requireAdmin, async (req, res) => {
       return { status: 404, data: { success: false, message: 'Không tìm thấy sản phẩm cần xóa!' } };
     }
 
-    writeJSON(PRODUCTS_FILE, products);
+    await writeJSON(PRODUCTS_FILE, products);
     return { status: 200, data: { success: true, message: 'Đã xóa sản phẩm thành công!' } };
   });
 
@@ -780,42 +840,64 @@ app.delete('/api/products/:id', requireAdmin, async (req, res) => {
 });
 
 // Upload ảnh sản phẩm (Chỉ Admin)
-app.post('/api/admin/upload-image', requireAdmin, (req, res) => {
+app.post('/api/admin/upload-image', requireAdmin, async (req, res) => {
   const { imageBase64 } = req.body;
 
-  if (!imageBase64) {
+  if (!imageBase64 || typeof imageBase64 !== 'string') {
     return res.status(400).json({ success: false, message: 'Vui lòng cung cấp dữ liệu hình ảnh!' });
   }
 
   try {
-    const matches = imageBase64.match(/^data:image\/([A-Za-z-+\/]+);base64,(.+)$/);
+    await ensureDb(false);
+    const matches = imageBase64.match(/^data:image\/([A-Za-z0-9.+/-]+);base64,(.+)$/s);
     let ext = 'png';
     let buffer;
     if (matches && matches.length === 3) {
-      ext = matches[1].replace('jpeg', 'jpg').replace('svg+xml', 'svg');
+      ext = matches[1]
+        .toLowerCase()
+        .replace('jpeg', 'jpg')
+        .replace('svg+xml', 'svg')
+        .replace('x-icon', 'ico')
+        .replace(/[^a-z0-9]/g, '') || 'png';
       buffer = Buffer.from(matches[2], 'base64');
     } else {
       buffer = Buffer.from(imageBase64, 'base64');
     }
 
+    if (!buffer || buffer.length === 0) {
+      return res.status(400).json({ success: false, message: 'Dữ liệu hình ảnh không hợp lệ!' });
+    }
+
     const safeName = 'img_' + Date.now() + '_' + Math.floor(Math.random() * 10000) + '.' + ext;
     const savePath = path.join(UPLOADS_DIR, safeName);
-    fs.writeFileSync(savePath, buffer);
 
-    // Lưu ảnh vào MongoDB để chống mất khi Render restart
+    // Lưu cục bộ nếu ổ đĩa cho phép ghi (trên Vercel Serverless hệ thống file là Read-Only)
+    let savedLocally = false;
+    try {
+      fs.writeFileSync(savePath, buffer);
+      savedLocally = true;
+    } catch (_) {}
+
+    // Bắt buộc đợi lưu ảnh vào MongoDB hoàn tất trước khi phản hồi
+    let savedToCloud = false;
     if (db) {
-      db.collection('images').replaceOne(
+      await db.collection('images').replaceOne(
         { filename: safeName },
         { filename: safeName, data: imageBase64, ext: ext, createdAt: new Date().toISOString() },
         { upsert: true }
-      ).catch(e => console.error('[MongoDB Image Error]', e.message));
+      );
+      savedToCloud = true;
+    }
+
+    if (!savedToCloud && !savedLocally) {
+      return res.status(500).json({ success: false, message: 'Chưa kết nối được Cloud Database để lưu ảnh!' });
     }
 
     const imageUrl = `/uploads/${safeName}`;
     res.json({ success: true, message: 'Tải ảnh thành công!', imageUrl: imageUrl });
   } catch (err) {
     console.error('Lỗi lưu ảnh:', err);
-    res.status(500).json({ success: false, message: 'Lỗi khi lưu ảnh lên máy chủ!' });
+    res.status(500).json({ success: false, message: 'Lỗi khi lưu ảnh lên máy chủ: ' + err.message });
   }
 });
 

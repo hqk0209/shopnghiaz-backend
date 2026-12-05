@@ -457,6 +457,36 @@ function handleDrop(e) {
   }
 }
 
+function compressImageDataUrl(dataUrl, mimeType, maxDim = 1280, quality = 0.85) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      let { width, height } = img;
+      if (width <= maxDim && height <= maxDim && dataUrl.length <= 900 * 1024) {
+        return resolve(dataUrl);
+      }
+      const ratio = Math.min(maxDim / width, maxDim / height, 1);
+      width = Math.round(width * ratio);
+      height = Math.round(height * ratio);
+
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, width, height);
+
+      // Giữ nền trong suốt với WebP nếu hỗ trợ, fallback JPEG nếu ảnh lớn
+      let out = canvas.toDataURL('image/webp', quality);
+      if (!out.startsWith('data:image/webp')) {
+        out = canvas.toDataURL('image/jpeg', quality);
+      }
+      resolve(out.length < dataUrl.length ? out : dataUrl);
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
 function processSelectedImage(file) {
   if (!file.type.startsWith('image/')) {
     showToast('Vui lòng chọn file hình ảnh (JPG, PNG, WEBP, GIF, SVG)!', 'error');
@@ -464,17 +494,28 @@ function processSelectedImage(file) {
   }
   currentSelectedFile = file;
   const reader = new FileReader();
-  reader.onload = (event) => {
-    currentUploadedBase64 = event.target.result;
+  reader.onload = async (event) => {
+    let dataUrl = event.target.result;
+    const isAnimOrVector = file.type === 'image/gif' || file.type === 'image/svg+xml';
+    if (!isAnimOrVector) {
+      dataUrl = await compressImageDataUrl(dataUrl, file.type);
+    } else if (dataUrl.length > 3.2 * 1024 * 1024) {
+      showToast('Ảnh GIF/SVG quá nặng (>3MB), vui lòng chọn ảnh nhẹ hơn!', 'error');
+      clearSelectedImage();
+      return;
+    }
+
+    currentUploadedBase64 = dataUrl;
     const previewCont = document.getElementById('imagePreviewContainer');
     const previewImg = document.getElementById('imagePreviewImg');
     const previewName = document.getElementById('imagePreviewName');
     const previewStatus = document.getElementById('imagePreviewStatus');
 
+    const finalKb = Math.round((dataUrl.length * 3) / 4 / 1024);
     if (previewCont) previewCont.classList.remove('hidden');
     if (previewImg) previewImg.src = currentUploadedBase64;
     if (previewName) previewName.innerText = file.name;
-    if (previewStatus) previewStatus.innerText = (file.size / 1024).toFixed(1) + ' KB - Đã sẵn sàng';
+    if (previewStatus) previewStatus.innerText = `${finalKb} KB - Đã sẵn sàng tải lên`;
     showToast('Đã nhận diện ảnh: ' + file.name, 'success');
   };
   reader.readAsDataURL(file);
@@ -495,6 +536,7 @@ function openEditProductModal(id) {
   const prod = allProducts.find(p => p.id === id);
   if (!prod) return;
 
+  clearSelectedImage();
   editingProductId = id;
   document.getElementById('admEditingProdId').value = id;
   document.getElementById('admProdName').value = prod.name;
@@ -515,6 +557,8 @@ function openEditProductModal(id) {
     previewImg.src = formatImageUrl(prod.image);
     previewName.innerText = 'Ảnh hiện tại của sản phẩm';
     previewStatus.innerText = 'Kéo thả hoặc chọn ảnh mới nếu muốn thay';
+  } else if (previewCont) {
+    previewCont.classList.add('hidden');
   }
 
   document.getElementById('admProdSubmitBtn').innerHTML = '<i data-lucide="check" class="w-4 h-4"></i> Cập Nhật Sản Phẩm';
@@ -540,16 +584,24 @@ function cancelEditingProduct() {
 async function handleAdminAddProductSubmit(e) {
   e.preventDefault();
 
-  const name = document.getElementById('admProdName').value.trim();
-  const price = document.getElementById('admProdPrice').value;
-  const stock = document.getElementById('admProdStock').value;
-  const category = document.getElementById('admProdCategory').value;
-  let image = document.getElementById('admProdImage').value.trim();
-  const description = document.getElementById('admProdDesc').value.trim();
-  const downloadUrl = (document.getElementById('admProdDownloadUrl') ? document.getElementById('admProdDownloadUrl').value.trim() : '');
+  const submitBtn = document.getElementById('admProdSubmitBtn');
+  if (submitBtn && submitBtn.disabled) return;
+  const origBtnHtml = submitBtn ? submitBtn.innerHTML : '';
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.innerHTML = 'Đang xử lý...';
+  }
 
-  if (currentUploadedBase64) {
-    try {
+  try {
+    const name = document.getElementById('admProdName').value.trim();
+    const price = document.getElementById('admProdPrice').value;
+    const stock = document.getElementById('admProdStock').value;
+    const category = document.getElementById('admProdCategory').value;
+    let image = document.getElementById('admProdImage').value.trim();
+    const description = document.getElementById('admProdDesc').value.trim();
+    const downloadUrl = (document.getElementById('admProdDownloadUrl') ? document.getElementById('admProdDownloadUrl').value.trim() : '');
+
+    if (currentUploadedBase64) {
       showToast('Đang tải hình ảnh lên máy chủ...', 'info');
       const upRes = await fetch('/api/admin/upload-image', {
         method: 'POST',
@@ -560,20 +612,25 @@ async function handleAdminAddProductSubmit(e) {
           filename: currentSelectedFile ? currentSelectedFile.name : 'product.png'
         })
       });
-      const upData = await upRes.json();
-      if (upData.success && upData.imageUrl) {
-        image = upData.imageUrl;
+
+      let upData = null;
+      try {
+        upData = await upRes.json();
+      } catch (_) {
+        upData = null;
       }
-    } catch (err) {
-      image = currentUploadedBase64;
+
+      if (!upRes.ok || !upData || !upData.success || !upData.imageUrl) {
+        showToast((upData && upData.message) || `Lỗi tải ảnh lên máy chủ (HTTP ${upRes.status}). Vui lòng thử lại!`, 'error');
+        return;
+      }
+      image = upData.imageUrl;
     }
-  }
 
-  if (!image) {
-    image = 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=500&auto=format&fit=crop&q=60';
-  }
+    if (!image) {
+      image = 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=500&auto=format&fit=crop&q=60';
+    }
 
-  try {
     const isEdit = !!editingProductId;
     const endpoint = isEdit ? `/api/products/${editingProductId}` : '/api/products';
     const method = isEdit ? 'PUT' : 'POST';
@@ -596,7 +653,17 @@ async function handleAdminAddProductSubmit(e) {
       showToast(data.message || 'Lỗi khi xử lý sản phẩm', 'error');
     }
   } catch (err) {
-    showToast('Lỗi kết nối máy chủ', 'error');
+    showToast('Lỗi kết nối máy chủ: ' + (err.message || ''), 'error');
+  } finally {
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      if (editingProductId) {
+        submitBtn.innerHTML = '<i data-lucide="check" class="w-4 h-4"></i> Cập Nhật Sản Phẩm';
+      } else {
+        submitBtn.innerHTML = origBtnHtml || '<i data-lucide="check" class="w-4 h-4"></i> Đăng Sản Phẩm';
+      }
+      if (window.lucide) lucide.createIcons();
+    }
   }
 }
 
